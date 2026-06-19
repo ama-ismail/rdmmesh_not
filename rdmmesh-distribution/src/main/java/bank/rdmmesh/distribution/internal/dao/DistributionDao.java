@@ -91,6 +91,18 @@ public interface DistributionDao {
                     + " LIMIT 1")
     Optional<String> findActiveSchemaJson(@Bind("codesetId") UUID codesetId);
 
+    /**
+     * Спецификация ключа справочника ({@code key_spec} как JSONB-текст). Нужна плоскому
+     * экспорту, чтобы выгружать key-part'ы под их собственными именами колонок
+     * ({@code parts[].name}), а не одной строкой {@code key_parts}. Empty — теоретически
+     * невозможно ({@code key_spec NOT NULL}), но обрабатываем graceful.
+     */
+    @SqlQuery(
+            "SELECT cs.key_spec::text"
+                    + "  FROM catalog.code_set cs"
+                    + " WHERE cs.id = :codesetId")
+    Optional<String> findKeySpecJson(@Bind("codesetId") UUID codesetId);
+
     record CodeSetRef(
             UUID codesetId, String codesetName,
             UUID domainId,  String domainName,
