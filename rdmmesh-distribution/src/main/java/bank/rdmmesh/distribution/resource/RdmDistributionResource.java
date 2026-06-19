@@ -41,6 +41,13 @@ import io.dropwizard.auth.Auth;
  * <p>Все эндпоинты read-only и требуют валидный JWT (любая base-роль). Ответы кэш-нейтральны
  * для пилота — content_hash возвращается в payload, но HTTP {@code ETag}/{@code Cache-Control}
  * мы не выставляем (мягкий debt §3 в handoff'е E8).
+ *
+ * <p><b>Плоский экспорт для ETL/dbt</b> ({@code /export?format=csv-flat|json-flat}): отдаёт
+ * справочник табличной формой, где каждая key-part и каждый атрибут — отдельная колонка с
+ * именем из схемы справочника ({@code key_spec.parts[].name} + {@code propertyOrder}), плюс
+ * {@code effective_from}/{@code effective_to}. В отличие от {@code format=csv} (дженерик-форма
+ * {@code key_parts}/{@code attributes}-JSON), эту выгрузку downstream (ecl_dbt seed) грузит
+ * напрямую без разворачивания JSON. Имена колонок универсальны (берутся из самого справочника).
  */
 @Path("/rdm/{domain}/{codeset}")
 @Produces(MediaType.APPLICATION_JSON)
@@ -117,10 +124,15 @@ public final class RdmDistributionResource {
             case "json" -> Response.ok(result).build();
             case "csv" -> csvResponse(result);
             case "xlsx" -> xlsxResponse(result);
+            case "csv-flat", "flat-csv", "seed" -> flatCsvResponse(result);
+            case "json-flat", "flat-json" -> Response.ok(flatPayload(result)).build();
             case "parquet" -> throw new WebApplicationException(
-                    "формат 'parquet' не реализован в MVP, используйте csv|json|xlsx", Response.Status.NOT_IMPLEMENTED);
+                    "формат 'parquet' не реализован в MVP, используйте csv|json|xlsx|csv-flat|json-flat",
+                    Response.Status.NOT_IMPLEMENTED);
             default -> throw new WebApplicationException(
-                    "неизвестный format: " + format + " (ожидается csv|json|xlsx)", Response.Status.BAD_REQUEST);
+                    "неизвестный format: " + format
+                            + " (ожидается csv|json|xlsx|csv-flat|json-flat)",
+                    Response.Status.BAD_REQUEST);
         };
     }
 
@@ -226,5 +238,54 @@ public final class RdmDistributionResource {
         } catch (IOException e) {
             return String.valueOf(o);
         }
+    }
+
+    // ── flat / seed-совместимый экспорт ──────────────────────────────────────────
+
+    private static Response flatCsvResponse(ExportResult result) {
+        List<String> columns = bank.rdmmesh.distribution.internal.FlatProjection.columns(result);
+        StreamingOutput stream = (OutputStream out) -> writeFlatCsv(result, columns, out);
+        String filename = result.domain() + "_" + result.codeset() + "_v" + result.version() + ".csv";
+        return Response.ok(stream)
+                .type("text/csv; charset=utf-8")
+                .header("Content-Disposition", "attachment; filename=\"" + filename + "\"")
+                .build();
+    }
+
+    private static void writeFlatCsv(ExportResult result, List<String> columns, OutputStream out)
+            throws IOException {
+        CsvMapper csv = new CsvMapper();
+        CsvSchema.Builder schema = CsvSchema.builder();
+        for (String c : columns) schema.addColumn(c);
+        CsvSchema csvSchema = schema.setUseHeader(true).build();
+        try (Writer w = new OutputStreamWriter(out, StandardCharsets.UTF_8)) {
+            try (var seqWriter = csv.writer(csvSchema).writeValues(w)) {
+                for (ItemDto i : result.items()) {
+                    seqWriter.write(bank.rdmmesh.distribution.internal.FlatProjection.row(i, result));
+                }
+            }
+        }
+    }
+
+    /**
+     * Self-describing JSON для машинной загрузки (dbt/Airflow): метаданные версии +
+     * список колонок + строки как объекты колонка→значение. Удобнее «дженерик»-JSON'а
+     * тем, что downstream получает готовую табличную форму без разворачивания attributes.
+     */
+    private static java.util.Map<String, Object> flatPayload(ExportResult result) {
+        List<String> columns = bank.rdmmesh.distribution.internal.FlatProjection.columns(result);
+        List<java.util.Map<String, Object>> rows = new java.util.ArrayList<>(result.items().size());
+        for (ItemDto i : result.items()) {
+            rows.add(bank.rdmmesh.distribution.internal.FlatProjection.row(i, result));
+        }
+        java.util.Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("domain", result.domain());
+        payload.put("codeset", result.codeset());
+        payload.put("version", result.version());
+        payload.put("content_hash", result.contentHash());
+        payload.put("columns", columns);
+        payload.put("row_count", rows.size());
+        payload.put("rows", rows);
+        return payload;
     }
 }
